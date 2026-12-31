@@ -96,11 +96,11 @@ function fixIeStaticMethodSubclassing() {
 	}
 }
 
-// Webpack magic comment to ignore import('fs')
+// Magic comments of webpack and Vite to ignore import('fs')
 function injectIgnoreComments() {
 	return {
 		renderChunk(code) {
-			return code.replace(`import(`, `import(/* webpackIgnore: true */ `)
+			return code.replace(`import(`, `import(/* webpackIgnore: true */ /* @vite-ignore */ `)
 		}
 	}
 }

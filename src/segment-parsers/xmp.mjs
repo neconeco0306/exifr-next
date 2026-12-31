@@ -87,9 +87,15 @@ export default class Xmp extends AppSegmentParserBase {
 		if (!this.localOptions.parse)
 			return xmpString
 		xmpString = idNestedTags(xmpString)
-		let tags = XmlTag.findAll(xmpString, 'rdf', 'Description')
-		if (tags.length === 0)
-			tags.push(new XmlTag('rdf', 'Description', undefined, xmpString))
+		let tags
+		budget = Math.max(MIN_BUDGET, xmpString.length * 64)
+		try {
+			tags = XmlTag.findAll(xmpString, 'rdf', 'Description')
+			if (tags.length === 0)
+				tags.push(new XmlTag('rdf', 'Description', undefined, xmpString))
+		} finally {
+			budget = Infinity
+		}
 		let xmp = {}
 		let namespace
 		for (let tag of tags) {
@@ -148,23 +154,117 @@ function pruneObject(object) {
 segmentParsers.set('xmp', Xmp)
 
 
+// ----- SCANNING -----
+
+
+// This was one regular expression for a whole tag. A small file could make it run for minutes, because it started
+// again at every '<' and read to the end each time. Now the text is read by hand and the work has a limit.
+// Normal XMP needs its length times the depth of its tags, which is far below the limit.
+const MIN_BUDGET = 20000000
+let budget = Infinity
+
+function spend(amount) {
+	budget -= amount
+	if (budget < 0) throw new Error('XMP is too complex')
+}
+
+// indexOf() that remembers the last result for each searched text. Repeated searches do not read the same part again.
+function createFinder(string) {
+	let cache = {}
+	return (searched, from) => {
+		let last = hasOwn(cache, searched) ? cache[searched] : undefined
+		if (last !== undefined && from >= last.from && (last.index === -1 || from <= last.index)) return last.index
+		let index = string.indexOf(searched, from)
+		spend((index === -1 ? string.length : index) - from)
+		cache[searched] = {from, index}
+		return index
+	}
+}
+
+// A-Z a-z 0-9 -
+const isAttrNameChar = code => (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || (code >= 48 && code <= 57) || code === 45
+const isNameChar     = code => isAttrNameChar(code) || code === 95
+const isDigit        = code => code >= 48 && code <= 57
+const isSpace        = code => code === 32 || (code >= 9 && code <= 13) || (code > 127 && /\s/.test(String.fromCharCode(code)))
+
+const COLON = 58
+
+// Reads <ns:name#id attr="value"> or <ns:name#id attr="value"/>. The id comes from idNestedTags().
+function readTagHead(string, start, find) {
+	let i = start + 1
+	while (isNameChar(string.charCodeAt(i))) i++
+	let nsEnd = i
+	if (nsEnd === start + 1 || string.charCodeAt(i) !== COLON) return
+	i++
+	while (isNameChar(string.charCodeAt(i))) i++
+	let nameEnd = i
+	if (nameEnd === nsEnd + 1) return
+	if (string[i] === '#' && isDigit(string.charCodeAt(i + 1))) {
+		i += 2
+		while (isDigit(string.charCodeAt(i))) i++
+	}
+	let attrsStart = i
+	while (true) {
+		let spaceStart = i
+		while (isSpace(string.charCodeAt(i))) i++
+		let char = string[i]
+		let selfClosing = char === '/' && string[i + 1] === '>'
+		if (selfClosing || char === '>') {
+			spend(i - start)
+			return {
+				ns: string.slice(start + 1, nsEnd),
+				name: string.slice(nsEnd + 1, nameEnd),
+				id: string.slice(nameEnd, attrsStart),
+				attrString: string.slice(attrsStart, i),
+				end: i + (selfClosing ? 2 : 1),
+				selfClosing
+			}
+		}
+		let nameStart = i
+		while (isNameChar(string.charCodeAt(i)) || string.charCodeAt(i) === COLON) i++
+		let quote = string[i + 1]
+		let valueEnd = -1
+		if (nameStart > spaceStart && i > nameStart && string[i] === '=' && (quote === '"' || quote === "'"))
+			valueEnd = find(quote, i + 2)
+		if (valueEnd === -1) {
+			spend(i - start)
+			return
+		}
+		i = valueEnd + 1
+	}
+}
+
+
 // ----- ATTRIBUTES -----
 
 
 export class XmlAttr {
 
+	// Finds everything that looks like ns:name="value".
 	static findAll(string) {
-		// NOTE: regex has to be recreated each time because it's stateful due to use in exec()
-		let regex = /([a-zA-Z0-9-]+):([a-zA-Z0-9-]+)=("[^"]*"|'[^']*')/gm
-		return matchAll(string, regex).map(XmlAttr.unpackMatch)
-	}
-
-	static unpackMatch(match) {
-		let ns = match[1]
-		let name = match[2]
-		let value = match[3].slice(1, -1)
-		value = normalizeValue(decodeEntities(value))
-		return new XmlAttr(ns, name, value)
+		let attrs = []
+		if (!string) return attrs
+		let findQuote = createFinder(string)
+		// Everything before start already belongs to an attribute.
+		let start = 0
+		let equals = -1
+		while ((equals = string.indexOf('=', equals + 1)) !== -1) {
+			let quote = string[equals + 1]
+			if (quote !== '"' && quote !== "'") continue
+			let nameStart = equals
+			while (nameStart > start && isAttrNameChar(string.charCodeAt(nameStart - 1))) nameStart--
+			if (nameStart === equals || nameStart === start || string[nameStart - 1] !== ':') continue
+			let nsStart = nameStart - 1
+			while (nsStart > start && isAttrNameChar(string.charCodeAt(nsStart - 1))) nsStart--
+			if (nsStart === nameStart - 1) continue
+			let end = findQuote(quote, equals + 2)
+			if (end === -1) continue
+			let value = normalizeValue(decodeEntities(string.slice(equals + 2, end)))
+			attrs.push(new XmlAttr(string.slice(nsStart, nameStart - 1), string.slice(nameStart, equals), value))
+			start = end + 1
+			equals = end
+		}
+		return attrs
 	}
 
 	constructor(ns, name, value) {
@@ -183,30 +283,41 @@ export class XmlAttr {
 // ----- TAGS -----
 
 
-const tagNamePartRegex = '[\\w\\d-]+'
 const VALUE_PROP = 'value'
 
 export class XmlTag {
 
+	// Handles both pair and self-closing tags. The end of a pair is the first closing tag with the same name and id.
 	static findAll(xmpString, ns, name) {
-		// NOTE: regex has to be recreated each time because it's stateful due to use in exec()
-		// handles both pair and self-closing tags.
-		if (ns !== undefined || name !== undefined) {
-			ns   = ns   || tagNamePartRegex
-			name = name || tagNamePartRegex
-			var regex = new RegExp(`<(${ns}):(${name})(#\\d+)?((\\s+?[\\w\\d-:]+=("[^"]*"|'[^']*'))*\\s*)(\\/>|>([\\s\\S]*?)<\\/\\1:\\2\\3>)`, 'gm')
-		} else {
-			var regex = /<([\w\d-]+):([\w\d-]+)(#\d+)?((\s+?[\w\d-:]+=("[^"]*"|'[^']*'))*\s*)(\/>|>([\s\S]*?)<\/\1:\2\3>)/gm
+		let tags = []
+		if (!xmpString) return tags
+		spend(xmpString.length)
+		let find = createFinder(xmpString)
+		let start = 0
+		while ((start = xmpString.indexOf('<', start)) !== -1) {
+			let head = readTagHead(xmpString, start, find)
+			if (head === undefined
+			|| (ns !== undefined && head.ns !== ns)
+			|| (name !== undefined && head.name !== name)) {
+				start++
+				continue
+			}
+			let innerXml
+			let end = head.end
+			if (!head.selfClosing) {
+				let closing = `</${head.ns}:${head.name}${head.id}>`
+				let innerEnd = find(closing, end)
+				if (innerEnd === -1) {
+					start++
+					continue
+				}
+				innerXml = xmpString.slice(end, innerEnd)
+				end = innerEnd + closing.length
+			}
+			tags.push(new XmlTag(head.ns, head.name, head.attrString, innerXml))
+			start = end
 		}
-		return matchAll(xmpString, regex).map(XmlTag.unpackMatch)
-	}
-
-	static unpackMatch(match) {
-		let ns = match[1]
-		let name = match[2]
-		let attrString = match[4]
-		let innerXml = match[8]
-		return new XmlTag(ns, name, attrString, innerXml)
+		return tags
 	}
 
 	constructor(ns, name, attrString, innerXml) {
@@ -287,11 +398,26 @@ var unwrapArray = array => array.length === 1 ? array[0] : array
 var getNamespace = (ns, root) => hasOwn(root, ns) ? root[ns] : root[ns] = {}
 var isSafeKey = key => key !== '__proto__'
 
+const CDATA_START = '<![CDATA['
+const CDATA_END = ']]>'
 const entities = {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'"}
 function decodeEntities(string) {
-	if (typeof string !== 'string' || !(string.includes('&') || string.includes('<![CDATA['))) return string
-	return string.replace(/<!\[CDATA\[([\s\S]*?)\]\]>|&(?:#(\d{1,7})|#[xX]([\da-fA-F]{1,6})|(amp|lt|gt|quot|apos));/g, (match, cdata, decimal, hex, name) => {
-		if (cdata !== undefined) return cdata
+	if (typeof string !== 'string') return string
+	let output = ''
+	let position = 0
+	let start
+	while ((start = string.indexOf(CDATA_START, position)) !== -1) {
+		let end = string.indexOf(CDATA_END, start + CDATA_START.length)
+		if (end === -1) break
+		output += decodeReferences(string.slice(position, start)) + string.slice(start + CDATA_START.length, end)
+		position = end + CDATA_END.length
+	}
+	return output + decodeReferences(string.slice(position))
+}
+
+function decodeReferences(string) {
+	if (!string.includes('&')) return string
+	return string.replace(/&(?:#(\d{1,7})|#[xX]([\da-fA-F]{1,6})|(amp|lt|gt|quot|apos));/g, (match, decimal, hex, name) => {
 		if (name) return entities[name]
 		let code = decimal ? parseInt(decimal, 10) : parseInt(hex, 16)
 		if (code === 0 || code > 0x10FFFF) return match
@@ -299,15 +425,6 @@ function decodeEntities(string) {
 		code -= 0x10000
 		return String.fromCharCode(0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF))
 	})
-}
-
-function matchAll(string, regex) {
-	let matches = []
-	if (!string) return matches
-	let match
-	while ((match = regex.exec(string)) !== null)
-		matches.push(match)
-	return matches
 }
 
 const MAX_SAFE_INTEGER = 9007199254740991

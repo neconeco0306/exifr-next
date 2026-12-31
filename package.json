@@ -1,6 +1,6 @@
 {
   "name": "exifr-next",
-  "version": "7.2.0",
+  "version": "7.2.1",
   "description": "A maintained fork of exifr. Reads EXIF, GPS, XMP, ICC and IPTC from JPEG, HEIC, AVIF, PNG, WebP and TIFF.",
   "author": "neconeco0306",
   "contributors": [

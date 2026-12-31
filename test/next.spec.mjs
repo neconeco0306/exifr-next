@@ -458,6 +458,30 @@ describe('exifr-next', () => {
 			assert.isUndefined({}.polluted3)
 		})
 
+		it('XMP that is made to be slow', async () => {
+			let size = 60000
+			let fill = text => text.repeat(Math.ceil(size / text.length)).slice(0, size)
+			let unique = ''
+			for (let i = 0; unique.length < size; i++) unique += `<a:b${i}>`
+			let xmps = [
+				rdf(fill('a') + '="1"'),
+				rdf(fill(' ')),
+				rdf('', fill('<a:b>')),
+				rdf('', fill('<a:b c="')),
+				rdf('', fill('<a:b c=\'<a:b c="\' ')),
+				rdf('', fill('<rdf:Description>')),
+				rdf('', '<a:b>' + fill('<![CDATA[') + '</a:b>'),
+				rdf('', unique),
+			]
+			for (let xmp of xmps) {
+				let start = Date.now()
+				let output = await parse(jpeg(exifSegment({ifd0: [ascii(0x010f, 'Maker')]}), xmpSegment(xmp)), {xmp: true})
+				assert.isBelow(Date.now() - start, 2000, xmp.slice(0, 200))
+				// The rest of the file is still read.
+				assert.equal(output.Make, 'Maker')
+			}
+		})
+
 		it('a tag that says it has 4 billion values', async () => {
 			let data = tiff({ifd0: [ascii(0x010f, 'Maker'), [0x0111, 3, Buffer.alloc(8), 0xffffffff]]})
 			assert.equal((await parseBoth(data)).Make, 'Maker')

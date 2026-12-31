@@ -1,5 +1,14 @@
 # Changelog
 
+## [7.2.1]
+
+### Security
+- XMP that is made to be slow could block the program. A 65 KB text took more than 5 seconds in 7.1.3. The parser has no regular expression for whole tags any more, and it stops with the error `XMP is too complex` if a text needs far too much work. The result for other XMP is the same.
+
+### Fixed
+- Next.js with Turbopack: `Couldn't load fs` and `Couldn't load zlib` on the server, and reading a file from a path failed (#107).
+- The code for bundlers has no `require()` with a variable any more (#86), and it has the comment for Vite (#92).
+
 ## [7.2.0]
 
 First version of exifr-next, a fork of exifr 7.1.3. The numbers are issues of [exifr](https://github.com/MikeKovarik/exifr/issues).

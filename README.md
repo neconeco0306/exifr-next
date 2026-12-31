@@ -20,6 +20,8 @@ npm install exifr@npm:exifr-next
 | XMP that wants to change `Object` | changes it, for your whole program | ignored |
 | A JPEG segment at the end of a chunk | all metadata can be lost | works |
 | One damaged tag | hides the rest | the rest is read |
+| XMP that is made to be slow | can block your program | stops with an error |
+| Next.js with Turbopack, on the server | `Couldn't load fs`, no files from a path | works |
 | WebP (only in the `full` bundle) | `Unknown file format` | EXIF, XMP, ICC |
 | XMP in HEIC and AVIF | not read | works |
 | PNG metadata after the image | not read | works, but not for URLs |
@@ -36,7 +38,7 @@ The [changelog](CHANGELOG.md) has the full list.
 
 **Tested with:** the 783 tests of exifr, new tests with files made for each problem, and 387 photos that were read with both versions. Each photo was read with two sets of options. The result was the same 727 times and different 47 times. The differences are metadata that was missing before, corrected text and positions, and other error messages. In two files, the EXIF that is now found takes the place of XMP values with the same name.
 
-**Not fixed:** compressed text and ICC of PNG in browsers, XMP that is made to be slow, the dynamic `import()` in webpack and Vite, Fuji RAF, BigTIFF, and writing metadata. Dates are still in the local time zone.
+**Not fixed:** compressed text and ICC of PNG in browsers, Fuji RAF, BigTIFF, and writing metadata. Dates are still in the local time zone.
 
 The code was written with the help of AI (Claude) and checked with the tests above. If a photo is read worse than with exifr, please open an issue.
 
