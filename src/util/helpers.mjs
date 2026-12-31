@@ -13,10 +13,16 @@ export function isEmpty(arg) {
 	    return Object.values(arg).filter(isDefined).length === 0
 }
 
-export function throwError(message) {
+export const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key)
+
+export function createError(message) {
 	let err = new Error(message)
 	delete err.stack
-	throw err
+	return err
+}
+
+export function throwError(message) {
+	throw createError(message)
 }
 
 export function removeNullTermination(string) {

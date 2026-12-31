@@ -33,25 +33,35 @@ export class Exifr {
 				return file[type] = true
 			}
 		}
-		// setup is called after read, so we need to close potentially open fs
-		if (this.file.close) this.file.close()
 		throwError(`Unknown file format`)
 	}
 
 	async parse() {
 		let {output, errors} = this
-		this.setup()
-		// We're try catching here and not inside the executeParsers() because we shouldn't parse
-		// segments if file parser throws.
-		if (this.options.silentErrors) {
-			await this.executeParsers().catch(this.pushToErrors)
-			errors.push(...this.fileParser.errors)
-		} else {
-			await this.executeParsers()
+		try {
+			this.setup()
+			// We're try catching here and not inside the executeParsers() because we shouldn't parse
+			// segments if file parser throws.
+			if (this.options.silentErrors) {
+				// Not .catch(), because transpiled async functions do not always return a promise.
+				try {
+					await this.executeParsers()
+				} catch (err) {
+					this.pushToErrors(err)
+				}
+				errors.push(...this.fileParser.errors)
+			} else {
+				await this.executeParsers()
+			}
+		} finally {
+			await this.close()
 		}
-		if (this.file.close) this.file.close()
 		if (this.options.silentErrors && errors.length > 0) output.errors = errors
 		return undefinedIfEmpty(output)
+	}
+
+	async close() {
+		if (this.file && this.file.close) await this.file.close()
 	}
 
 	// TODO: Silent error handling needs major rework in order to enable reading 
@@ -66,33 +76,44 @@ export class Exifr {
 	//           If it crashed, we'd also prematurely close before extracting any data.
 	async executeParsers() {
 		let {output} = this
+		let tiffOutput
 		await this.fileParser.parse()
 		let promises = Object.values(this.parsers).map(async parser => {
-			let parserOutput = await parser.parse()
-			// each parser may want to merge its output into global differently.
-			parser.assignToOutput(output, parserOutput)
+			try {
+				let parserOutput = await parser.parse()
+				// each parser may want to merge its output into global differently.
+				parser.assignToOutput(output, parserOutput)
+				if (parser === this.parsers.tiff) tiffOutput = parserOutput
+				if (this.options.silentErrors) this.errors.push(...parser.errors)
+			} catch (err) {
+				if (!this.options.silentErrors) throw err
+				this.pushToErrors(err)
+			}
 		})
-		if (this.options.silentErrors) {
-			promises = promises.map(promise => promise.catch(this.pushToErrors))
-		}
 		await Promise.all(promises)
+		// XMP often has the same dates as EXIF, but as text. The Date objects of EXIF stay.
+		if (tiffOutput && this.parsers.xmp && this.fileParser.constructor.exifOverXmp)
+			this.parsers.tiff.assignToOutput(output, tiffOutput)
 	}
 
 	async extractThumbnail() {
-		this.setup()
-		let {options, file} = this
-		let TiffParser = segmentParsers.get('tiff', options)
-		var seg
-		if (file.tiff)
-			seg = {start: 0, type: 'tiff'}
-		else if (file.jpeg)
-			seg = await this.fileParser.getOrFindSegment('tiff')
-		if (seg === undefined) return
-		let chunk = await this.fileParser.ensureSegmentChunk(seg)
-		let parser = this.parsers.tiff = new TiffParser(chunk, options, file)
-		let thumb = await parser.extractThumbnail()
-		if (file.close) file.close()
-		return thumb
+		try {
+			this.setup()
+			let {options, file} = this
+			let TiffParser = segmentParsers.get('tiff', options)
+			var seg
+			if (file.tiff)
+				seg = {start: 0, type: 'tiff'}
+			else if (file.jpeg)
+				seg = await this.fileParser.getOrFindSegment('tiff')
+			if (seg === undefined) return
+			// Offsets in .tif files can point to any place in the file.
+			let chunk = file.tiff ? file : await this.fileParser.ensureSegmentChunk(seg)
+			let parser = this.parsers.tiff = new TiffParser(chunk, options, file)
+			return await parser.extractThumbnail()
+		} finally {
+			await this.close()
+		}
 	}
 
 }

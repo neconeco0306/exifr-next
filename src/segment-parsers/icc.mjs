@@ -31,6 +31,7 @@ export default class Icc extends AppSegmentParserBase {
 		seg.chunkNumber  = chunk.getUint8(offset + 16)
 		seg.chunkCount   = chunk.getUint8(offset + 17)
 		seg.multiSegment = seg.chunkCount > 1
+		seg.position     = seg.chunkNumber
 		return seg
 	}
 
@@ -118,13 +119,17 @@ export default class Icc extends AppSegmentParserBase {
 		let entrySize   = chunk.getUint32(tagOffset + 12)
 		let entryOffset = tagOffset + 16
 		let values      = []
+		let textLength = 0
 		for (let i = 0; i < entryCount; i++) {
+			// Damaged files can have billions of entries, or all of them at the same place.
+			if (i > 0 && (entrySize < 12 || entryOffset + 12 > chunk.byteLength || textLength > chunk.byteLength * 2)) break
 			let lang    = chunk.getString(entryOffset + 0, 2)
 			let country = chunk.getString(entryOffset + 2, 2)
 			let length  = chunk.getUint32(entryOffset + 4)
 			let offset  = chunk.getUint32(entryOffset + 8) + tagOffset
 			let text = normalizeString(chunk.getUnicodeString(offset, length))
 			values.push({lang, country, text})
+			textLength += text.length * 2
 			entryOffset += entrySize
 		}
 		if (entryCount === 1)

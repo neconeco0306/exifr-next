@@ -1,13 +1,16 @@
 import {BufferView} from './util/BufferView.mjs'
 import {Options} from './options.mjs'
 import {tagKeys, tagValues, tagRevivers} from './tags.mjs'
-import {throwError} from './util/helpers.mjs'
+import {throwError, hasOwn} from './util/helpers.mjs'
 import {segmentParsers} from './plugins.mjs'
 
 
 const MAX_APP_SIZE = 65536 // 64kb
 
 const DEFAULT = 'DEFAULT'
+
+const MIN_CHUNK_LIMIT = 10
+const MAX_READ_AHEAD = 1024 * 1024
 
 export class FileParserBase {
 
@@ -20,6 +23,21 @@ export class FileParserBase {
 	}
 
 	errors = []
+
+	// One damaged part of the file should not hide the others.
+	// (Not .catch() on the result: transpiled async functions do not always return a promise.)
+	async attempt(methodName, arg) {
+		try {
+			return await this[methodName](arg)
+		} catch (err) {
+			this.catchError(err)
+		}
+	}
+
+	catchError(err) {
+		if (!this.options.silentErrors) throw err
+		this.errors.push(err)
+	}
 
 	injectSegment(type, chunk) {
 		if (this.options[type].enabled)
@@ -51,6 +69,30 @@ export class FileParserBase {
 				}
 			}
 		}
+	}
+
+	readAhead = 32 * 1024
+
+	// Reads a part of the file, if it is not in memory yet. Returns false if the file is too short,
+	// or if a file of unknown size (from a server) would need too many requests.
+	async ensureBytes(offset, length) {
+		let {file} = this
+		if (file.chunked && !file.available(offset, length)) {
+			if (file.size === undefined) {
+				if (file.chunksRead >= Math.max(this.options.chunkLimit, MIN_CHUNK_LIMIT)) return false
+				await file.readChunk(offset, Math.max(length, this.options.chunkSize))
+			} else {
+				if (offset + length > file.size) return false
+				// Read more and more ahead. Images can have thousands of small parts.
+				this.readAhead = Math.min(this.readAhead * 2, MAX_READ_AHEAD)
+				let end = Math.min(file.size, offset + Math.max(length, this.readAhead))
+				// The memory grows in large steps, and not a little with every read.
+				if (end > file.byteLength) file._tryExtend(0, Math.min(file.size, Math.max(end, file.byteLength * 2)))
+				await file.ensureChunk(offset, end - offset)
+			}
+			return file.available(offset, length)
+		}
+		return offset + length <= file.byteLength
 	}
 
 	async readSegments(segments) {
@@ -188,7 +230,7 @@ export class AppSegmentParserBase {
 
 	handleError = error => {
 		if (this.options.silentErrors)
-			this.errors.push(error.message)
+			this.errors.push(error)
 		else
 			throw error
 	}
@@ -200,7 +242,7 @@ export class AppSegmentParserBase {
 	assignObjectToOutput(root, key, parserOutput) {
 		if (this.globalOptions.mergeOutput)
 			return Object.assign(root, parserOutput)
-		if (root[key])
+		if (hasOwn(root, key) && root[key])
 			Object.assign(root[key], parserOutput)
 		else
 			root[key] = parserOutput

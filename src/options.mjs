@@ -198,7 +198,10 @@ var defaults = {
 }
 
 
+// Objects are kept weakly. Otherwise every call with a new options object would stay in memory.
 var existingInstances = new Map
+// IE10 has no WeakMap. The options are then created for every call.
+var existingObjectInstances = typeof WeakMap === 'undefined' ? {get() {}, set() {}} : new WeakMap
 
 export class Options extends SharedOptions {
 
@@ -206,10 +209,12 @@ export class Options extends SharedOptions {
 	static default = defaults
 
 	static useCached(userOptions) {
-		let options = existingInstances.get(userOptions)
+		let isObject = typeof userOptions === 'object' && userOptions !== null
+		let instances = isObject ? existingObjectInstances : existingInstances
+		let options = instances.get(userOptions)
 		if (options !== undefined) return options
 		options = new this(userOptions)
-		existingInstances.set(userOptions, options)
+		instances.set(userOptions, options)
 		return options
 	}
 

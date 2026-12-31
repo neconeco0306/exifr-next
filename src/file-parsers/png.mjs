@@ -2,6 +2,7 @@ import {FileParserBase} from '../parser.mjs'
 import {fileParsers, segmentParsers} from '../plugins.mjs'
 import * as platform from '../util/platform.mjs'
 import dynamicImport from '../util/import.mjs'
+import {uint8ArrayToText} from '../util/BufferView.mjs'
 
 
 let zlibPromise = dynamicImport('zlib')
@@ -21,8 +22,14 @@ const IHDR = 'ihdr'
 const ICCP = 'iccp'
 const TEXT = 'text'
 const ITXT = 'itxt'
+const ZTXT = 'ztxt'
+const IEND = 'iend'
+const IDAT = 'idat'
 const EXIF = 'exif' // eXIf
-const pngMetaChunks = [IHDR, ICCP, TEXT, ITXT, EXIF]
+const pngMetaChunks = [IHDR, ICCP, TEXT, ITXT, ZTXT, EXIF]
+
+// Small compressed chunks can become very large.
+const MAX_INFLATED_SIZE = 64 * 1024 * 1024
 
 export class PngFileParser extends FileParserBase {
 
@@ -35,24 +42,40 @@ export class PngFileParser extends FileParserBase {
 	}
 
 	async parse() {
-		let {file} = this
-		await this.findPngChunksInRange(PNG_MAGIC_BYTES.length, file.byteLength)
+		await this.findPngChunks(PNG_MAGIC_BYTES.length)
 		await this.readSegments(this.metaChunks)
 		this.findIhdr()
-		this.parseTextChunks()
-		await this.findExif().catch(this.catchError)
-		await this.findXmp().catch(this.catchError)
-		await this.findIcc().catch(this.catchError)
+		await this.attempt('parseTextChunks')
+		await this.attempt('findExif')
+		await this.attempt('findXmp')
+		await this.attempt('findIcc')
 	}
 
-	catchError = err => this.errors.push(err)
+	// Never thrown, also without silentErrors.
+	catchError(err) {
+		this.errors.push(err)
+	}
+
+	// All compressed parts of the file together.
+	inflatedSize = 0
+
+	async inflate(uint8array) {
+		let zlib = await zlibPromise
+		let output = zlib.inflateSync(uint8array, {maxOutputLength: Math.max(1, MAX_INFLATED_SIZE - this.inflatedSize)})
+		this.inflatedSize += output.length
+		return output
+	}
 
 	metaChunks = []
 	unknownChunks = []
 
-	async findPngChunksInRange(offset, end) {
+	// Metadata can also be after the image data. So we go from chunk to chunk until the end,
+	// but only read the headers.
+	async findPngChunks(offset) {
 		let {file} = this
-		while (offset < end) {
+		// No await in the condition of the loop, because the bundles for old browsers cannot do that.
+		let readable = await this.ensureBytes(offset, LENGTH_SIZE + TYPE_SIZE)
+		while (readable) {
 			let size = file.getUint32(offset) // size without crc
 			let marker = file.getUint32(offset + LENGTH_SIZE)
 			let name = file.getString(offset + LENGTH_SIZE, 4)
@@ -60,24 +83,62 @@ export class PngFileParser extends FileParserBase {
 			let start = offset + LENGTH_SIZE + TYPE_SIZE
 			let length = size + LENGTH_SIZE + TYPE_SIZE + CRC_SIZE
 			let seg = {type, offset, length, start, size, marker}
-			if (pngMetaChunks.includes(type))
-				this.metaChunks.push(seg)
-			else
-				this.unknownChunks.push(seg)
-			offset += length
+			// Every part of a file from a server is a request. There, only what is before the image is read.
+			if (type === IEND || (type === IDAT && file.chunked && file.size === undefined)) {
+				readable = false
+			} else {
+				if (!pngMetaChunks.includes(type)) {
+					this.unknownChunks.push(seg)
+				} else if (size > 0) {
+					let complete = await this.ensureBytes(start, size)
+					if (complete) this.metaChunks.push(seg)
+				}
+				offset += length
+				readable = await this.ensureBytes(offset, LENGTH_SIZE + TYPE_SIZE)
+			}
 		}
 	}
 
-	// PNG additionally stores simple string key:value pairs each in separate tEXt chunks.
+	// PNG additionally stores simple string key:value pairs each in separate tEXt, zTXt and iTXt chunks.
 	// There can be many of them, the format is simple enough to not mandate custom segment-parser class.
 	// For simplicity's and performance's sake. And these chunks do not specifically belong (like for example into iptc, exif, etc...)
 	// So we're just parse it all here and merge the output into ihdr (rest of PNG header data).
-	parseTextChunks() {
-		let textChunks = this.metaChunks.filter(info => info.type === TEXT)
-		for (let seg of textChunks) {
-			let [key, val] = this.file.getString(seg.start, seg.size).split('\0')
-			this.injectKeyValToIhdr(key, val)
+	async parseTextChunks() {
+		for (let i = 0; i < this.metaChunks.length; i++) {
+			let {type} = this.metaChunks[i]
+			if (type !== TEXT && type !== ZTXT && type !== ITXT) continue
+			let text = await this.attempt('readTextChunk', this.metaChunks[i])
+			if (text === undefined) continue
+			if (text.key === PNG_XMP_PREFIX)
+				this.xmp = text.value
+			else
+				this.injectKeyValToIhdr(text.key, text.value)
 		}
+	}
+
+	// http://www.libpng.org/pub/png/spec/1.2/PNG-Chunks.html#C.tEXt
+	// tEXt: key, null, text
+	// zTXt: key, null, 1 byte method, compressed text
+	// iTXt: key, null, 1 byte is compressed, 1 byte method, language, null, translated key, null, UTF-8 text
+	async readTextChunk({type, chunk}) {
+		let bytes = chunk.toUint8()
+		let keyEnd = findNull(bytes, 0)
+		let key = uint8ArrayToText(bytes.subarray(0, keyEnd))
+		let start = keyEnd + 1
+		let compressed = type === ZTXT
+		if (type === ZTXT)
+			start += 1
+		else if (type === ITXT) {
+			compressed = bytes[start] === 1
+			start = findNull(bytes, findNull(bytes, start + 2) + 1) + 1
+		}
+		let content = bytes.subarray(start)
+		if (compressed) {
+			// Browsers have no zlib that works at once.
+			if (!platform.node) return undefined
+			content = await this.inflate(content)
+		}
+		return {key, value: uint8ArrayToText(content.subarray(0, findNull(content, 0)))}
 	}
 
 	injectKeyValToIhdr(key, val) {
@@ -100,23 +161,15 @@ export class PngFileParser extends FileParserBase {
 		this.injectSegment('tiff', seg.chunk)
 	}
 
-	// http://www.libpng.org/pub/png/spec/1.2/PNG-Chunks.html#C.iTXt
-	// iTXt chunk header is slightly complicated. It contains multiple null-terminator-separated info.
-	// The XMP data is present after third null-terminator.
 	async findXmp() {
-		let itxtChunks = this.metaChunks.filter(info => info.type === ITXT)
-		for (let seg of itxtChunks) {
-			let prefix = seg.chunk.getString(0, PNG_XMP_PREFIX.length)
-			if (prefix === PNG_XMP_PREFIX)
-				this.injectSegment('xmp', seg.chunk)
-		}
+		if (this.xmp !== undefined) this.injectSegment('xmp', this.xmp)
 	}
 
 	async findIcc() {
 		let seg = this.metaChunks.find(info => info.type === ICCP)
 		if (!seg) return
 		let {chunk} = seg
-		let chunkHead = chunk.getUint8Array(0, 81)
+		let chunkHead = chunk.getUint8Array(0, Math.min(81, chunk.byteLength))
 		// icc profile has variable length (up to 80B) followed by null terminator.
 		let nameLength = 0
 		// Get length of the profile name by looking for the null terminator.
@@ -127,13 +180,15 @@ export class PngFileParser extends FileParserBase {
 		this.injectKeyValToIhdr('ProfileName', profileName)
 		// ICC data is zlib compressed by default. Spec doesn't even allow raw data.
 		if (platform.node) {
-			let zlib = await zlibPromise
-			let dataChunk = chunk.getUint8Array(iccpHeaderLength)
-			dataChunk = zlib.inflateSync(dataChunk)
-			this.injectSegment('icc', dataChunk)
+			this.injectSegment('icc', await this.inflate(chunk.toUint8().subarray(iccpHeaderLength)))
 		}
 	}
 
+}
+
+function findNull(bytes, offset) {
+	while (offset < bytes.length && bytes[offset] !== 0) offset++
+	return offset
 }
 
 fileParsers.set('png', PngFileParser)

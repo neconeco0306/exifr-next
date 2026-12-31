@@ -5,7 +5,6 @@ import {throwError} from '../util/helpers.mjs'
 
 
 const allowedSidecars = ['xmp', 'icc', 'iptc', 'tiff']
-const noop = () => {}
 
 export async function sidecar(input, opts, segType) {
 	let options = new Options(opts)
@@ -25,8 +24,10 @@ export async function sidecar(input, opts, segType) {
 			// skip unsupported sidecar types
 			if (!allowedSidecars.includes(type)) continue
 			// break the loop if parsing succeeded
-			let output = await handleSeg(type, chunk, options).catch(noop)
-			if (output) return output
+			try {
+				let output = await handleSeg(type, chunk, options)
+				if (output) return output
+			} catch (err) {}
 		}
 		throwError(`Unknown file format`)
 	}

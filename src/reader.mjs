@@ -16,7 +16,7 @@ export function read(arg, options) {
 		return readString(arg.src, options)
 	else if (arg instanceof Uint8Array || arg instanceof ArrayBuffer || arg instanceof DataView)
 		return new BufferView(arg)
-	else if (platform.browser && arg instanceof Blob)
+	else if (typeof Blob !== 'undefined' && arg instanceof Blob)
 		return callReader(arg, options, 'blob', readBlobAsArrayBuffer)
 	else
 		throwError(INVALID_INPUT)
@@ -47,7 +47,12 @@ async function callReader(url, options, readerName, readerFn) {
 async function callReaderClass(input, options, readerName) {
 	let Reader = fileReaders.get(readerName)
 	let file = new Reader(input, options)
-	await file.read()
+	try {
+		await file.read()
+	} catch (err) {
+		await file.close()
+		throw err
+	}
 	return file
 }
 
@@ -60,7 +65,8 @@ async function callReaderFunction(input, readerFn) {
 
 export const fetchUrlAsArrayBuffer = url => fetch(url).then(res => res.arrayBuffer())
 
-export const readBlobAsArrayBuffer = blob => new Promise((resolve, reject) => {
+// Node.js has Blob, but no FileReader.
+export const readBlobAsArrayBuffer = blob => typeof FileReader === 'undefined' ? blob.arrayBuffer() : new Promise((resolve, reject) => {
 	let reader = new FileReader()
 	reader.onloadend = () => resolve(reader.result || new ArrayBuffer)
 	reader.onerror = reject

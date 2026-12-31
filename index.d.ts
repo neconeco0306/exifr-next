@@ -45,6 +45,9 @@ interface Options extends FormatOptions {
 	// PNG only only segment
 	ihdr?: FormatOptions | boolean,
 	// other options
+	silentErrors?: boolean,
+	chunked?: boolean,
+	httpHeaders?: {[name: string]: string},
 	sanitize?: boolean,
 	mergeOutput?: boolean,
 	firstChunkSize?: number,
@@ -87,6 +90,7 @@ export class Exifr {
 	read(data: Input): Promise<void>;
 	parse(): Promise<any>;
 	extractThumbnail(): Promise<Uint8Array | undefined>;
+	close(): Promise<void>;
 }
 
 declare const _default: {
@@ -110,7 +114,7 @@ declare const _default: {
 	segmentParsers: typeof segmentParsers;
 	fileReaders:    typeof fileReaders;
 
-	Exifr: Exifr;
+	Exifr: typeof Exifr;
 }
 
 export default _default

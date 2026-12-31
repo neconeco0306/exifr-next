@@ -2,7 +2,7 @@ import {fileParsers} from '../plugins.mjs'
 import {FileParserBase} from '../parser.mjs'
 // Only HEIC uses BufferView.getUint64
 import '../util/BufferView-get64.mjs'
-import {BufferView} from '../util/BufferView.mjs'
+import {throwError} from '../util/helpers.mjs'
 
 
 // 4 length + 4 kind + 8 (not always) for additional 64b length field
@@ -12,19 +12,21 @@ const boxHeaderLength = 16
 
 export class IsoBmffParser extends FileParserBase {
 
-	parseBoxes(offset = 0) {
+	parseBoxes(offset = 0, end = this.file.byteLength) {
 		let boxes = []
-		while (offset < this.file.byteLength - 4) {
+		while (offset + 8 <= end) {
 			let box = this.parseBoxHead(offset)
 			boxes.push(box)
-			if (box.length === 0) break
+			// 0 = until the end of the file. Other small numbers are damage, and would never end.
+			if (!(box.length >= 8)) break
 			offset += box.length
 		}
 		return boxes
 	}
 
 	parseSubBoxes(box) {
-		box.boxes = this.parseBoxes(box.start)
+		let end = box.length === 0 ? this.file.byteLength : box.offset + box.length
+		box.boxes = this.parseBoxes(box.start, Math.min(end, this.file.byteLength))
 	}
 
 	findBox(box, kind) {
@@ -57,107 +59,114 @@ export class IsoBmffParser extends FileParserBase {
 
 export class HeifFileParser extends IsoBmffParser {
 
+	static exifOverXmp = true
+
 	// NOTE: most parsers check if bytes 4-8 are 'ftyp' and then if 8-12 is one of heic/heix/hevc/hevx/heim/heis/hevm/hevs/mif1/msf1
 	//       but bytes 20-24 are actually always 'heic' for all of these formats
 	static canHandle(file, firstTwoBytes) {
 		// The file starts with 4 byte FTYP number. The value is unlikely more than 30, let alone 2^32 FTYPs.
 		// So it's safe to assume that if first two bytes are 0, then this is HEIC.
 		if (firstTwoBytes !== 0) return false
-		let ftypLength = file.getUint16(2)
-		if (ftypLength > 50) return false
-		let offset = 16
-		let compatibleBrands = []
-		while (offset < ftypLength) {
-			compatibleBrands.push(file.getString(offset, 4))
-			offset += 4
-		}
-		return compatibleBrands.includes(this.type)
+		if (file.byteLength < 16 || file.getString(4, 4) !== 'ftyp') return false
+		// iOS 18 writes 52 bytes and more, because of the additional brands of HDR photos.
+		let ftypLength = Math.min(file.getUint32(0), file.byteLength)
+		if (this.brands.includes(file.getString(8, 4))) return true
+		for (let offset = 16; offset + 4 <= ftypLength; offset += 4)
+			if (file.getString(offset, 4) === this.type) return true
+		return false
 	}
 
 	async parse() {
 		let nextBoxOffset = this.file.getUint32(0)
+		await this.ensureBytes(nextBoxOffset, boxHeaderLength)
 		let meta = this.parseBoxHead(nextBoxOffset)
 		while (meta.kind !== 'meta') {
+			// Damaged files can have a box without a length. It would never end.
+			if (!(meta.length >= 8)) throwError('Invalid HEIF file: no meta box')
 			nextBoxOffset += meta.length
-			await this.file.ensureChunk(nextBoxOffset, boxHeaderLength)
+			if (!await this.ensureBytes(nextBoxOffset, 8)) throwError('Invalid HEIF file: no meta box')
+			await this.ensureBytes(nextBoxOffset, boxHeaderLength)
 			meta = this.parseBoxHead(nextBoxOffset)
 		}
-		await this.file.ensureChunk(meta.offset, meta.length)
+		await this.ensureBytes(meta.offset, meta.length)
 		this.parseBoxFullHead(meta)
 		this.parseSubBoxes(meta)
-		//await this.findThumb(meta)
-		if (this.options.icc.enabled)  await this.findIcc(meta)
-		if (this.options.tiff.enabled) await this.findExif(meta)
+		if (this.options.icc.enabled)  await this.attempt('findIcc', meta)
+		if (this.options.tiff.enabled) await this.attempt('findExif', meta)
+		if (this.options.xmp.enabled)  await this.attempt('findXmp', meta)
 	}
 
 	async registerSegment(key, offset, length) {
-		await this.file.ensureChunk(offset, length)
+		if (!await this.ensureBytes(offset, length)) throwError(`Segment unreachable: ${key}`)
 		let chunk = this.file.subarray(offset, length)
 		this.createParser(key, chunk)
 	}
-/*
-	async findThumb(meta) {
-		let iref = this.findBox(meta, 'iref')
-		if (iref === undefined) return
-		this.parseBoxFullHead(iref)
-		let thmb = this.findBox(iref, 'thmb')
-		if (thmb === undefined) return
-		let thumbLocId = this.file.getUint16(thmb.offset + 8)
-		let iloc = this.findBox(meta, 'iloc')
-		if (iloc === undefined) return
-		let extent = this.findExtentInIloc(iloc, thumbLocId)
-		if (extent === undefined) return
-		let [thumbOffset, thumbLength] = extent
-		console.log('thumbOffset', thumbOffset)
-		console.log('thumbLength', thumbLength)
-		await this.file.ensureChunk(thumbOffset, thumbLength)
-		let chunk = this.file.subarray(thumbOffset, thumbLength)
-		return chunk.toUint8()
-	}
-*/
 	async findIcc(meta) {
 		let iprp = this.findBox(meta, 'iprp')
 		if (iprp === undefined) return
 		let ipco = this.findBox(iprp, 'ipco')
 		if (ipco === undefined) return
-		let colr = this.findBox(ipco, 'colr')
+		// There can be more than one colr box. Only these two types have an ICC profile inside.
+		if (ipco.boxes === undefined) this.parseSubBoxes(ipco)
+		let colr = ipco.boxes.filter(box => {
+			if (box.kind !== 'colr' || !(box.length > 12)) return false
+			let type = this.file.getString(box.start, 4)
+			return type === 'prof' || type === 'rICC'
+		})[0]
 		if (colr === undefined) return
-		await this.registerSegment('icc', colr.offset + 12, colr.length)
+		await this.registerSegment('icc', colr.start + 4, colr.length - (colr.start - colr.offset) - 4)
 	}
 
 	async findExif(meta) {
+		let extent = this.findItem(meta, 'Exif')
+		if (extent === undefined) return
+		let [exifOffset, exifLength] = extent
+		if (!await this.ensureBytes(exifOffset, 4)) throwError('Exif is outside of the file')
+		let nameSize = this.file.getUint32(exifOffset)
+		let extentContentShift = 4 + nameSize
+		if (extentContentShift >= exifLength) throwError('Invalid Exif in HEIF file')
+		await this.registerSegment('tiff', exifOffset + extentContentShift, exifLength - extentContentShift)
+	}
+
+	async findXmp(meta) {
+		let extent = this.findItem(meta, 'mime', 'application/rdf+xml')
+		if (extent === undefined) return
+		await this.registerSegment('xmp', extent[0], extent[1])
+	}
+
+	// Returns offset and length of the item in the file.
+	findItem(meta, type, contentType) {
 		let iinf = this.findBox(meta, 'iinf')
 		if (iinf === undefined) return
 		let iloc = this.findBox(meta, 'iloc')
 		if (iloc === undefined) return
-		let exifLocId = this.findExifLocIdInIinf(iinf)
-		let extent = this.findExtentInIloc(iloc, exifLocId)
-		if (extent === undefined) return
-		let [exifOffset, exifLength] = extent
-		await this.file.ensureChunk(exifOffset, exifLength)
-		let nameSize = this.file.getUint32(exifOffset)
-		//let name = this.file.getString(exifOffset + 4, nameSize)
-		let extentContentShift = 4 + nameSize
-		exifOffset += extentContentShift
-		exifLength -= extentContentShift
-		await this.registerSegment('tiff', exifOffset, exifLength)
+		let itemId = this.findItemIdInIinf(iinf, type, contentType)
+		if (itemId === undefined) return
+		return this.findExtentInIloc(iloc, itemId, this.findBox(meta, 'idat'))
 	}
 
-	findExifLocIdInIinf(box) {
+	findItemIdInIinf(box, wantedType, wantedContentType) {
 		this.parseBoxFullHead(box)
-		let offset = box.start
-		let count = this.file.getUint16(offset)
+		let countSize = box.version === 0 ? 2 : 4
+		let offset = box.start + countSize
+		let end = box.offset + box.length
 		let infe, infeOffset, idSize, name
-		offset += 2
-		while (count--) {
+		while (offset + 12 <= end) {
 			infe = this.parseBoxHead(offset)
+			if (!(infe.length >= 8)) return
 			this.parseBoxFullHead(infe)
 			infeOffset = infe.start
 			if (infe.version >= 2) {
 				idSize = infe.version === 3 ? 4 : 2
 				name = this.file.getString(infeOffset + idSize + 2, 4)
-				if (name === 'Exif')
-					return this.file.getUintBytes(infeOffset, idSize)
+				if (name === wantedType) {
+					let stringsOffset = infeOffset + idSize + 6
+					let strings = this.file.getUint8Array(stringsOffset, Math.max(0, infe.offset + infe.length - stringsOffset))
+					// item name, null, content type, null
+					let contentType = String.fromCharCode.apply(null, Array.from(strings).slice(0, 1000)).split('\0')[1]
+					if (wantedContentType === undefined || contentType === wantedContentType)
+						return this.file.getUintBytes(infeOffset, idSize)
+				}
 			}
 			offset += infe.length
 		}
@@ -170,7 +179,7 @@ export class HeifFileParser extends IsoBmffParser {
 		return [n0, n1]
 	}
 
-	findExtentInIloc(box, wantedLocId) {
+	findExtentInIloc(box, wantedLocId, idat) {
 		this.parseBoxFullHead(box)
 		let offset = box.start
 		let [offsetSize, lengthSize]    = this.get8bits(offset++)
@@ -183,18 +192,28 @@ export class HeifFileParser extends IsoBmffParser {
 		offset += itemCountSize
 		while (itemCount--) {
 			let itemId = this.file.getUintBytes(offset, itemIdSize)
-			offset += itemIdSize + constMethodSize + 2 + baseOffsetSize // itemId + construction_method + data_reference_index + base_offset
+			offset += itemIdSize
+			// 0 = offset in the file, 1 = offset in the idat box, 2 = offset in another item
+			let constMethod = constMethodSize === 0 ? 0 : this.file.getUint16(offset) & 0xf
+			offset += constMethodSize + 2 // construction_method + data_reference_index
+			let baseOffset = this.file.getUintBytes(offset, baseOffsetSize) || 0
+			offset += baseOffsetSize
 			let extentCount = this.file.getUint16(offset)
 			offset += 2
 			if (itemId === wantedLocId) {
 				if (extentCount > 1) {
-					console.warn(`ILOC box has more than one extent but we're only processing one\nPlease create an issue at https://github.com/MikeKovarik/exifr with this file`)
+					console.warn(`ILOC box has more than one extent but we're only processing one\nPlease create an issue at https://github.com/neconeco0306/exifr-next with this file`)
 					// iloc contains items array, each of which contains extents.
 					// theres usually only one extent in each item but if there's more
 				}
+				if (extentCount === 0 || constMethod > 1) return
+				if (constMethod === 1) {
+					if (idat === undefined) return
+					baseOffset += idat.start
+				}
 				return [
 					// extent offset
-					this.file.getUintBytes(offset + indexSize, offsetSize),
+					baseOffset + (this.file.getUintBytes(offset + indexSize, offsetSize) || 0),
 					// extent length
 					this.file.getUintBytes(offset + indexSize + offsetSize, lengthSize),
 				]
@@ -207,10 +226,12 @@ export class HeifFileParser extends IsoBmffParser {
 
 export class HeicFileParser extends HeifFileParser {
 	static type = 'heic'
+	static brands = ['heic', 'heix', 'heim', 'heis', 'hevc', 'hevx']
 }
 
 export class AvifFileParser extends HeifFileParser {
 	static type = 'avif'
+	static brands = ['avif', 'avis']
 }
 
 fileParsers.set('heic', HeicFileParser)

@@ -4,11 +4,12 @@ import {TAG_IFD_EXIF, TAG_IFD_GPS, TAG_IFD_INTEROP, TAG_MAKERNOTE, TAG_USERCOMME
 import {TAG_GPS_LATREF, TAG_GPS_LAT, TAG_GPS_LONREF, TAG_GPS_LON} from '../tags.mjs'
 import {TIFF_LITTLE_ENDIAN, TIFF_BIG_ENDIAN} from '../util/helpers.mjs'
 import {isEmpty, normalizeString} from '../util/helpers.mjs'
-import {throwError, estimateMetadataSize} from '../util/helpers.mjs'
+import {throwError, createError, estimateMetadataSize} from '../util/helpers.mjs'
 import {tiffBlocks} from '../options.mjs'
 
 
 const MALFORMED = 'Malformed EXIF data'
+const UNREAD = {}
 
 const THUMB_OFFSET = 0x0201
 const THUMB_LENGTH = 0x0202
@@ -61,6 +62,11 @@ function getTypedArray(type) {
 	}
 }
 
+const MAX_BLOCK_ERRORS = 20
+const MAX_VALUE_SIZE = 4 * 1024 * 1024
+const MAX_REQUESTS = 20
+const POINTERS = [TAG_IFD_EXIF, TAG_IFD_GPS, TAG_IFD_INTEROP]
+
 // WARNING: In .tif files, exif can be before ifd0
 // - namely issue-metadata-extractor-152.tif offsets are: EXIF 2468122, IFD0 2468716, GPS  2468550
 
@@ -94,29 +100,58 @@ export class TiffCore extends AppSegmentParserBase {
 		let onlyPick = pick.size > 0
 		let nothingToSkip = skip.size === 0
 		let entriesCount = this.chunk.getUint16(offset)
+		this.blockErrors = 0
+		this.blockSize = 0
 		offset += 2
 		for (let i = 0; i < entriesCount; i++) {
+			if (offset + 12 > this.chunk.byteLength) {
+				this.handleError(createError(`Invalid TIFF block. block: ${blockKey.toUpperCase()} ends outside of the data`))
+				break
+			}
 			let tag = this.chunk.getUint16(offset)
 			if (onlyPick) {
 				if (pick.has(tag)) {
 					// We have a list only of tags to pick, this tag is one of them, so read it.
-					block.set(tag, this.parseTag(offset, tag, blockKey))
+					this.readTag(block, offset, tag, blockKey)
 					pick.delete(tag)
 					if (pick.size === 0) break
 				}
 			} else if (nothingToSkip || !skip.has(tag)) {
 				// We're not limiting what tags to pick. Also this tag is not on a blacklist.
-				block.set(tag, this.parseTag(offset, tag, blockKey))
+				this.readTag(block, offset, tag, blockKey)
 			}
 			offset += 12
 		}
 		return block
 	}
 
+	// One damaged tag should not hide all the others.
+	readTag(block, offset, tag, blockKey) {
+		try {
+			let value = this.parseTag(offset, tag, blockKey)
+			if (value !== UNREAD) block.set(tag, value)
+		} catch (err) {
+			// A block can say that it has 65535 tags. Do not collect an error for each of them.
+			if (++this.blockErrors <= MAX_BLOCK_ERRORS) this.handleError(err)
+		}
+	}
+
+	// Parts of .tif files that were not read are zeros in memory.
+	isRead(offset, length) {
+		let {file} = this
+		return !(file && file.tiff && file.chunked) || length === 0 || file.available(offset, length)
+	}
+
 	parseTag(offset, tag, blockKey) {
 		let {chunk} = this
 		let type       = chunk.getUint16(offset + 2)
 		let valueCount = chunk.getUint32(offset + 4)
+		// Some programs write the wrong type here, but the value is always the offset of a block.
+		if (POINTERS.indexOf(tag) !== -1 && (type === BYTE || type === ASCII || type === UNDEFINED))
+			return chunk.getUint32(offset + 8)
+		if (type < BYTE || type > IFD)
+			throwError(`Invalid TIFF value type. block: ${blockKey.toUpperCase()}, tag: ${tag.toString(16)}, type: ${type}, offset ${offset}`)
+
 		let valueSize = SIZE_LOOKUP[type]
 		let totalSize = valueSize * valueCount
 		if (totalSize <= 4)
@@ -124,21 +159,32 @@ export class TiffCore extends AppSegmentParserBase {
 		else
 			offset = chunk.getUint32(offset + 8)
 
-		if (type < BYTE || type > IFD)
-			throwError(`Invalid TIFF value type. block: ${blockKey.toUpperCase()}, tag: ${tag.toString(16)}, type: ${type}, offset ${offset}`)
-
-		if (offset > chunk.byteLength) {
-			// TODO: future API
-			//this.tagsOutsideChunk.push({tag, offset, type, valueCount, valueSize, totalSize})
-			throwError(`Invalid TIFF value offset. block: ${blockKey.toUpperCase()}, tag: ${tag.toString(16)}, type: ${type}, offset ${offset} is outside of chunk size ${chunk.byteLength}`)
+		// .tif files are read in parts, and the value can be in a part that is not in memory yet.
+		if (this.unread && !chunk.available(offset, totalSize)) {
+			this.unread.push([offset, totalSize])
+			return UNREAD
 		}
+
+		if (offset + totalSize > chunk.byteLength && valueSize === 1) {
+			// Text or data that is only a little too long. Take what is there.
+			let rest = chunk.byteLength - offset
+			if (rest * 2 > totalSize && this.isRead(offset, rest)) valueCount = totalSize = rest
+		}
+
+		if (offset + totalSize > chunk.byteLength || !this.isRead(offset, totalSize))
+			throwError(`Invalid TIFF value offset. block: ${blockKey.toUpperCase()}, tag: ${tag.toString(16)}, type: ${type}, offset ${offset} is outside of chunk size ${chunk.byteLength}`)
+
+		// Thousands of tags can point to the same large value.
+		this.blockSize += totalSize
+		if (this.blockSize > chunk.byteLength * 2 + 65536)
+			throwError(`Too much data in block ${blockKey.toUpperCase()}`)
 
 		if (type === BYTE) // type 1
 			return chunk.getUint8Array(offset, valueCount)
 
 		// ascii strings, array of 8bits/1byte values.
 		if (type === ASCII) // type 2
-			return normalizeString(chunk.getString(offset, valueCount))
+			return normalizeString(chunk.getText(offset, valueCount))
 
 		// undefined/buffers of 8bit/1byte values.
 		if (type === UNDEFINED) // type 7
@@ -234,11 +280,12 @@ export class TiffExif extends TiffCore {
 	}
 
 	// this is ugly but needed for async-to-promise babel plugin to work
-	safeParse(methodName) {
-		let result = this[methodName]()
-		// Ugly IE fix, async functions always return promises, but not when transpiled.
-		if (result.catch !== undefined) result = result.catch(this.handleError)
-		return result
+	async safeParse(methodName) {
+		try {
+			return await this[methodName]()
+		} catch (err) {
+			this.handleError(err)
+		}
 	}
 
 	findIfd0Offset() {
@@ -256,11 +303,47 @@ export class TiffExif extends TiffCore {
 		}
 	}
 
-	parseBlock(offset, blockKey) {
+	async parseBlock(offset, blockKey) {
+		if (typeof offset !== 'number')
+			throwError(`Invalid offset of block ${blockKey.toUpperCase()}`)
+		let {file} = this
 		let block = new Map
 		this[blockKey] = block
+		if (file.tiff && file.chunked) {
+			// Read the list of tags, then find out which values are somewhere else in the file, and read them.
+			await file.ensureChunk(offset, 2)
+			await file.ensureChunk(offset, 2 + this.chunk.getUint16(offset) * 12 + 4)
+			this.unread = []
+			let errorCount = this.errors.length
+			this.parseTags(offset, blockKey, block)
+			let {unread} = this
+			this.unread = undefined
+			if (unread.length === 0) return block
+			await this.readParts(unread)
+			block.clear()
+			this.errors.length = errorCount
+		}
 		this.parseTags(offset, blockKey, block)
 		return block
+	}
+
+	// Values that are close to each other are read together, because files on servers need a request for each part.
+	async readParts(parts) {
+		let {file} = this
+		parts.sort((a, b) => a[0] - b[0])
+		for (let i = 0; i < parts.length; i++) {
+			let [start, length] = parts[i]
+			// Image data, or damage.
+			if (length > MAX_VALUE_SIZE) continue
+			let end = start + length
+			while (i + 1 < parts.length && parts[i + 1][0] <= end + 4096 && parts[i + 1][1] <= MAX_VALUE_SIZE) {
+				i++
+				end = Math.max(end, parts[i][0] + parts[i][1])
+			}
+			if (file.size !== undefined) end = Math.min(end, file.size)
+			else if (file.chunksRead >= MAX_REQUESTS) return
+			if (end > start) await file.ensureChunk(start, end - start)
+		}
 	}
 
 	async parseIfd0Block() {
@@ -277,7 +360,7 @@ export class TiffExif extends TiffCore {
 		if (file.tiff)
 			await file.ensureChunk(this.ifd0Offset, estimateMetadataSize(this.options))
 		// Parse IFD0 block.
-		let ifd0 = this.parseBlock(this.ifd0Offset, 'ifd0')
+		let ifd0 = await this.parseBlock(this.ifd0Offset, 'ifd0')
 		// Cancel if the ifd0 is empty (imaged created from scratch in photoshop).
 		if (ifd0.size === 0) return
 		// Store offsets of other blocks in the TIFF segment.
@@ -308,7 +391,7 @@ export class TiffExif extends TiffCore {
 		if (this.exifOffset === undefined) return
 		if (this.file.tiff)
 			await this.file.ensureChunk(this.exifOffset, estimateMetadataSize(this.options))
-		let exif = this.parseBlock(this.exifOffset, 'exif')
+		let exif = await this.parseBlock(this.exifOffset, 'exif')
 		if (!this.interopOffset) this.interopOffset = exif.get(TAG_IFD_INTEROP)
 		this.makerNote   = exif.get(TAG_MAKERNOTE)
 		this.userComment = exif.get(TAG_USERCOMMENT)
@@ -334,15 +417,30 @@ export class TiffExif extends TiffCore {
 		if (this.gps) return
 		if (!this.ifd0) await this.parseIfd0Block()
 		if (this.gpsOffset === undefined) return
-		let gps = this.parseBlock(this.gpsOffset, 'gps')
+		let gps = await this.parseBlock(this.gpsOffset, 'gps')
 		if (gps && gps.has(TAG_GPS_LAT) && gps.has(TAG_GPS_LON)) {
-			// TODO: assign this to this.translated or this.output when blocks are broken down to separate classes
-			//gps.latitude  = ConvertDMSToDD(...gps.get(TAG_GPS_LAT), gps.get(TAG_GPS_LATREF))
-			//gps.longitude = ConvertDMSToDD(...gps.get(TAG_GPS_LON), gps.get(TAG_GPS_LONREF))
-			gps.set('latitude',  ConvertDMSToDD(...gps.get(TAG_GPS_LAT), gps.get(TAG_GPS_LATREF)))
-			gps.set('longitude', ConvertDMSToDD(...gps.get(TAG_GPS_LON), gps.get(TAG_GPS_LONREF)))
+			let latitude  = convertDmsToDd(gps.get(TAG_GPS_LAT), this.getGpsRef(TAG_GPS_LATREF))
+			let longitude = convertDmsToDd(gps.get(TAG_GPS_LON), this.getGpsRef(TAG_GPS_LONREF))
+			// Phones without permission for the location write 0/0. That is no place.
+			if (isFinite(latitude) && isFinite(longitude)) {
+				gps.set('latitude',  latitude)
+				gps.set('longitude', longitude)
+			}
 		}
 		return gps
+	}
+
+	// Without the hemisphere, a place in the south or west gets the wrong sign.
+	// So it is read here too if the user did not pick it. It is then not in the output.
+	getGpsRef(wantedTag) {
+		if (this.gps.has(wantedTag)) return this.gps.get(wantedTag)
+		let {chunk, gpsOffset} = this
+		let entriesCount = chunk.getUint16(gpsOffset)
+		for (let i = 0; i < entriesCount; i++) {
+			let offset = gpsOffset + 2 + i * 12
+			if (offset + 12 > chunk.byteLength) return
+			if (chunk.getUint16(offset) === wantedTag) return this.parseTag(offset, wantedTag, 'gps')
+		}
 	}
 
 	// INTEROP block of TIFF of APP1 segment
@@ -361,9 +459,14 @@ export class TiffExif extends TiffCore {
 	async parseThumbnailBlock(force = false) {
 		if (this.ifd1 || this.ifd1Parsed) return
 		if (this.options.mergeOutput && !force) return
+		if (this.file.tiff && this.file.chunked) {
+			this.findIfd0Offset()
+			await this.file.ensureChunk(this.ifd0Offset, 2)
+			await this.file.ensureChunk(this.ifd0Offset, 2 + this.chunk.getUint16(this.ifd0Offset) * 12 + 4)
+		}
 		this.findIfd1Offset()
 		if (this.ifd1Offset > 0) {
-			this.parseBlock(this.ifd1Offset, 'ifd1')
+			await this.parseBlock(this.ifd1Offset, 'ifd1')
 			this.ifd1Parsed = true
 		}
 		return this.ifd1
@@ -377,6 +480,11 @@ export class TiffExif extends TiffCore {
 		// TODO: replace 'ThumbnailOffset' & 'ThumbnailLength' by raw keys (when tag dict is not included)
 		let offset = this.ifd1.get(THUMB_OFFSET)
 		let length = this.ifd1.get(THUMB_LENGTH)
+		if (offset === undefined || length === undefined) return
+		if (this.file.tiff) await this.file.ensureChunk(offset, length)
+		// A thumbnail that is cut at the end can still be shown.
+		length = Math.min(length, this.chunk.byteLength - offset)
+		if (length <= 0) return
 		return this.chunk.getUint8Array(offset, length)
 	}
 
@@ -418,10 +526,12 @@ export class TiffExif extends TiffCore {
 
 }
 
-function ConvertDMSToDD(degrees, minutes, seconds, direction) {
-	var dd = degrees + (minutes / 60) + (seconds / (60*60))
-	if (direction === 'S' || direction === 'W') dd *= -1
-	return dd
+// Degrees, minutes, seconds. Some programs write only degrees, or degrees and minutes.
+function convertDmsToDd(dms, direction) {
+	if (typeof dms === 'number') dms = [dms]
+	let [degrees, minutes, seconds] = Array.from(dms || [])
+	let dd = degrees + (minutes || 0) / 60 + (seconds || 0) / 3600
+	return /^[SW]/i.test(direction) ? -dd : dd
 }
 
 segmentParsers.set('tiff', TiffExif)

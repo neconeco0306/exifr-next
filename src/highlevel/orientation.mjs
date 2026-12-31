@@ -32,7 +32,7 @@ export let rotateCanvas = true
 export let rotateCss = true
 
 if (typeof navigator === 'object') {
-	let ua = navigator.userAgent
+	let ua = navigator.userAgent || ''
 	if (ua.includes('iPad') || ua.includes('iPhone')) {
 		// doesn't always match in webview: https://github.com/MikeKovarik/exifr/pull/42
 		let matchArray = ua.match(/OS (\d+)_(\d+)/)
@@ -45,14 +45,14 @@ if (typeof navigator === 'object') {
 			rotateCss = false
 		}
 	} else if (ua.includes('OS X 10')) {
-		let [, version] = ua.match(/OS X 10[_.](\d+)/)
+		let [, version] = ua.match(/OS X 10[_.](\d+)/) || []
 		rotateCanvas = rotateCss = Number(version) < 15
 	}
 	if (ua.includes('Chrome/')) {
-		let [, version] = ua.match(/Chrome\/(\d+)/)
+		let [, version] = ua.match(/Chrome\/(\d+)/) || []
 		rotateCanvas = rotateCss = Number(version) < 81
 	} else if (ua.includes('Firefox/')) {
-		let [, version] = ua.match(/Firefox\/(\d+)/)
+		let [, version] = ua.match(/Firefox\/(\d+)/) || []
 		rotateCanvas = rotateCss = Number(version) < 77
 	}
 }

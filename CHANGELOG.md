@@ -1,6 +1,49 @@
 # Changelog
 
-## [Unreleased]
+## [7.2.0]
+
+First version of exifr-next, a fork of exifr 7.1.3. The numbers are issues of [exifr](https://github.com/MikeKovarik/exifr/issues).
+
+### Security
+- XMP in a photo could change `Object` and `Object.prototype` of the program that read it (#142).
+- A small PNG with a compressed ICC profile could take a lot of memory. All compressed parts of a file together now stop at 64 MB.
+- A damaged HEIC file could make the parser run forever.
+- In Node.js, the parts of a file that were not read could contain old memory of the process.
+- ICC texts with billions of entries, and TIFF files where thousands of tags point to the same data, no longer fill the memory.
+- A tag that says it has billions of values, or a block with thousands of damaged tags, is now an error and not a crash.
+
+### Added
+- WebP: EXIF, XMP and ICC (#129). Only in the `full` bundle.
+- HEIC and AVIF: XMP (#104).
+- PNG: metadata after the image (not for URLs), text in UTF-8, and compressed text (`zTXt`, `iTXt`) in Node.js (#97).
+- `Exifr#close()`.
+- `Blob` as input in Node.js.
+
+### Fixed
+- HEIC photos of iOS 18 and other files with a long list of brands were an `Unknown file format` (#138).
+- HEIC files whose metadata is in the `idat` box or uses a base offset.
+- JPEG: all metadata was lost if a segment began at the end of a chunk (#141).
+- JPEG: EXIF was not found if it was not in the first 512 bytes (#128).
+- One damaged tag no longer hides all the others.
+- TIFF: values far away from the list of tags, and thumbnails.
+- Windows titles, comments, authors and keywords (`XPTitle` ...) were unreadable if they had letters that are not in Latin-1, such as Japanese or Cyrillic.
+- IPTC in UTF-8 (#82), and EXIF text in Latin-1.
+- Extended XMP was damaged where a letter was cut between two segments.
+- XMP: `&amp;` and other entities, CDATA, and long numbers that lost their last digits (#122).
+- GPS: `NaN` for photos without a position (#114), positions given in degrees only, and the wrong hemisphere when only `GPSLatitude` and `GPSLongitude` are picked (#89).
+- The module no longer fails to load in browsers with an unusual user agent.
+- The file is closed after an error (#111).
+- Memory that grew with each call that had a new options object.
+- `httpHeaders` of the caller is no longer changed. Servers that ignore ranges work.
+
+### Changed
+- An unknown date such as `0000:00:00 00:00:00` is a string. It was a `Date` in 1899.
+- IPTC text is UTF-8 if it can be, otherwise Latin-1. It was always Latin-1.
+- Text that is a little longer than its segment is cut at the end of the segment.
+- Node.js 21 and later is no longer taken for a browser. It reads 512 bytes first, like older versions.
+- PNG and WebP files are read further, to find metadata after the image.
+- `output.errors` also has errors of single tags. They were lost before, or stopped the parser.
+- `gps()` gives `undefined` if the position is empty. It was `NaN`.
 
 ## [7.1.3]
 

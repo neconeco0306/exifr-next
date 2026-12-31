@@ -39,7 +39,7 @@ export class Base64Reader extends ChunkedReader {
 			length = this.size
 		}
 		let end = offset + length
-		let blockEnd = blockStart + Math.ceil(end / 3) * 4
+		let blockEnd = Math.ceil(end / 3) * 4
 		base64 = base64.slice(blockStart, blockEnd)
 
 		let clampedLength = Math.min(length, this.size - offset)

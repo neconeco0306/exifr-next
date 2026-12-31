@@ -36,6 +36,11 @@ function getSegmentType(buffer, offset, length) {
 			return type
 }
 
+// How many bytes the segment parsers read to find out what a segment is, and where its content starts.
+// The longest one is extended XMP. Only IPTC can need more, because it can be anywhere in its segment.
+const IDENTIFICATION_SIZE = 80
+const MARKER_2_APP13 = 0xed
+
 
 // https://en.wikipedia.org/wiki/JPEG_File_Interchange_Format
 // https://sno.phy.queensu.ca/~phil/exiftool/TagNames/JPEG.html
@@ -92,6 +97,8 @@ export class JpegFileParser extends FileParserBase {
 			this.wanted    = new Set(wanted)
 		}
 		this.unfinishedMultiSegment = false
+		this.missingBytes = 0
+		this.endReached = false
 	}
 
 	async findAppSegments(offset = 0, wantedArray) {
@@ -108,8 +115,10 @@ export class JpegFileParser extends FileParserBase {
 		// findAppSegmentsInRange() returns offset where next segment starts. If we didn't store it, next time we continue
 		// we might start in middle of data segment and would uselessly read & parse through noise.
 		offset = this.findAppSegmentsInRange(offset, file.byteLength)
-		// If user only requests TIFF it's not necessary to read any more chunks. Because EXIF in jpg is always near the start of the file.
-		if (this.options.onlyTiff) return
+		// search for APP segments was cancelled because we reached raw jpeg image data.
+		if (offset === undefined) return
+		// Without the image data as an end, EXIF would be searched in the whole image.
+		if (this.options.onlyTiff && this.options.stopAfterSos === false) return
 		if (file.chunked) {
 			// We're in chunked mode and couldn't find all wanted segments.
 			// We'll read couple more chunks and parse them until we've found everything or hit chunk limit.
@@ -121,10 +130,17 @@ export class JpegFileParser extends FileParserBase {
 				let hasIncompleteSegments = this.appSegments.some(seg => !this.file.available(seg.offset || seg.start, seg.length || seg.size))
 				// Start reading where we the next block begins. That way we avoid reading part of file where some jpeg image data may be.
 				// Unless there's an incomplete segment. In this case start reading right where the last chunk ends to get the whole segment.
-				if (offset > nextChunkOffset && !hasIncompleteSegments)
+				if (this.missingBytes > 0) {
+					let size = Math.max(this.missingBytes, this.options.chunkSize)
+					let chunk = await file.readChunk(offset, size)
+					eof = !chunk || chunk.byteLength < size
+					// Nothing more to wait for. Use what is there.
+					if (eof) this.endReached = true
+				} else if (offset > nextChunkOffset && !hasIncompleteSegments)
 					eof = !await file.readNextChunk(offset)
 				else
 					eof = !await file.readNextChunk(nextChunkOffset)
+				this.missingBytes = 0
 				offset = this.findAppSegmentsInRange(offset, file.byteLength)
 				// search for APP segments was cancelled because we reached raw jpeg image data.
 				if (offset === undefined) return
@@ -135,7 +151,7 @@ export class JpegFileParser extends FileParserBase {
 	findAppSegmentsInRange(offset, end) {
 		// TLDR: Make space for MARKER and LENGTH.
 		// Don't read right till end. If the last byte is marker, then length is out of bounds and crashes.
-		end -= 2
+		end -= 3
 		let {file, findAll, wanted, remaining, options} = this
 		let marker2, length, type, Parser, seg, segOpts
 		for (; offset < end; offset++) {
@@ -145,11 +161,27 @@ export class JpegFileParser extends FileParserBase {
 			if (isAppMarker(marker2)) {
 				// WE FOUND APP-N SEGMENT
 				length = file.getUint16(offset + 2)
-				type = getSegmentType(file, offset, length)
+				// The beginning of the segment is not in memory yet. Continue here with the next chunk.
+				let canContinue = file.chunked && !file.fullyRead && !this.endReached
+				if (canContinue && offset + IDENTIFICATION_SIZE > file.byteLength) {
+					this.missingBytes = IDENTIFICATION_SIZE
+					break
+				}
+				seg = undefined
+				try {
+					type = getSegmentType(file, offset, length)
+					if (type && wanted.has(type))
+						seg = segmentParsers.get(type).findPosition(file, offset)
+				} catch (err) {
+					type = undefined
+					if (canContinue && marker2 === MARKER_2_APP13 && wanted.has('iptc') && offset + length + 2 > file.byteLength) {
+						this.missingBytes = length + 2
+						break
+					}
+				}
 				if (type && wanted.has(type)) {
 					// known and parseable segment found
 					Parser = segmentParsers.get(type)
-					seg = Parser.findPosition(file, offset)
 					segOpts = options[type]
 					seg.type = type
 					this.appSegments.push(seg)
@@ -197,7 +229,7 @@ export class JpegFileParser extends FileParserBase {
 		this.mergedAppSegments = grouped.map(([type, typeSegments]) => {
 			let Parser = segmentParsers.get(type, this.options)
 			if (Parser.handleMultiSegments) {
-				let chunk = Parser.handleMultiSegments(typeSegments)
+				let chunk = Parser.handleMultiSegments(typeSegments.sort(byPosition))
 				return {type, chunk}
 			} else {
 				return typeSegments[0]
@@ -219,6 +251,9 @@ export class JpegFileParser extends FileParserBase {
 	}
 
 }
+
+// Parts of a segment do not have to be in the right order in the file.
+const byPosition = (a, b) => (a.position || 0) - (b.position || 0)
 
 function groupBy(array, key) {
 	let groups = new Map

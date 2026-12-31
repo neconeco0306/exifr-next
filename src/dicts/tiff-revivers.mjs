@@ -49,6 +49,8 @@ function reviveVersion(bytes) {
 function reviveDate(string) {
 	if (typeof string !== 'string') return undefined
 	var [year, month, day, hours, minutes, seconds] = string.trim().split(/[-: ]/g).map(Number)
+	// '0000:00:00 00:00:00' is how cameras without a clock say 'unknown'
+	if (month === 0 || day === 0) return string
 	var date = new Date(year, month - 1, day)
 	if (!Number.isNaN(hours) && !Number.isNaN(minutes) && !Number.isNaN(seconds)) {
 		date.setHours(hours)
@@ -61,18 +63,22 @@ function reviveDate(string) {
 		return date
 }
 
+// Windows always writes these in little endian. Some programs use big endian. There, all latin letters start
+// with a zero. Some Japanese letters do that in little endian too (U+4E00, U+3000), but not a whole text.
 function reviveUcs2String(arg) {
 	if (typeof arg === 'string') return arg
-	let codePoints = []
-	let le = arg[1] === 0 && arg[arg.length - 1] === 0 // little endian
-	if (le) {
-		for (let i = 0; i < arg.length; i += 2)
-			codePoints.push(mergeBytes(arg[i + 1], arg[i]))
-	} else {
-		for (let i = 0; i < arg.length; i += 2)
-			codePoints.push(mergeBytes(arg[i], arg[i + 1]))
+	let length = arg.length - arg.length % 2
+	let letters = 0, zerosFirst = 0
+	for (let i = 0; i < length; i += 2) {
+		if (arg[i] === 0 && arg[i + 1] === 0) continue
+		letters++
+		if (arg[i] === 0) zerosFirst++
 	}
-	return normalizeString(String.fromCodePoint(...codePoints))
+	let le = letters < 3 || zerosFirst < letters
+	let string = ''
+	for (let i = 0; i < length; i += 2)
+		string += String.fromCharCode(le ? mergeBytes(arg[i + 1], arg[i]) : mergeBytes(arg[i], arg[i + 1]))
+	return normalizeString(string)
 }
 
 function mergeBytes(byte1, byte2) {

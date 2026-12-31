@@ -4,7 +4,7 @@ import path from 'path'
 import {promises as fs} from 'fs'
 
 
-export var isBrowser = typeof navigator === 'object'
+export var isBrowser = typeof document === 'object' // Node.js has a navigator too, since version 21
 export var isNode = typeof process === 'object' && process.versions && process.versions.node
 
 if (isBrowser) mocha.setup('bdd')

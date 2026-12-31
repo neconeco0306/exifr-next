@@ -73,7 +73,7 @@ export default class Iptc extends AppSegmentParserBase {
 
 	parse() {
 		let {raw} = this
-		let iterableLength = this.chunk.byteLength - 1
+		let iterableLength = this.chunk.byteLength - 4
 		let foundFirstProp = false
 		for (let offset = 0; offset < iterableLength; offset++) {
 			// NOTE: IPTC has wariable header. data can start immediately or after couple of bytes. So we need to seek
@@ -83,7 +83,9 @@ export default class Iptc extends AppSegmentParserBase {
                 foundFirstProp = true
 				let size = this.chunk.getUint16(offset + 3)
 				let key = this.chunk.getUint8(offset + 2)
-				let val = this.chunk.getLatin1String(offset + 5, size)
+				if (offset + 5 + size > this.chunk.byteLength) break
+				// Most programs write UTF-8 today, and not all of them say so.
+				let val = this.chunk.getText(offset + 5, size)
 				raw.set(key, this.pluralizeValue(raw.get(key), val))
 				// skip iterating over the bytes we've already read
 				offset += 4 + size

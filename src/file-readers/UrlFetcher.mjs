@@ -18,12 +18,18 @@ export class UrlFetcher extends ChunkedReader {
 	async _readChunk(offset, length) {
 		let end = length ? offset + length - 1 : undefined
 		// note: end in http range is inclusive, unlike APIs in node,
-		let headers = this.options.httpHeaders || {};
+		let headers = Object.assign({}, this.options.httpHeaders)
 		if (offset || end) headers.range = `bytes=${[offset, end].join('-')}`
 		let res = await fetch(this.input, {headers})
 		let abChunk = await res.arrayBuffer()
 		let bytesRead = abChunk.byteLength
 		if (res.status === 416) return undefined
+		// The server ignored the range and sent the whole file.
+		if (res.status === 200 && offset > 0) {
+			this.size = bytesRead
+			this.set(abChunk, 0, true)
+			return this.subarray(offset, Math.max(0, Math.min(length, bytesRead - offset)))
+		}
 		if (bytesRead !== length) this.size = offset + bytesRead
 		return this.set(abChunk, offset, true)
 	}

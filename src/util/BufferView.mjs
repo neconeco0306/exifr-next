@@ -2,7 +2,13 @@ import {throwError} from './helpers.mjs'
 import {hasBuffer} from '../util/platform.mjs'
 
 
-const arrayToCharCode = arr => String.fromCharCode.apply(null, arr)
+// In parts, because a function cannot take a very long list of arguments.
+const arrayToCharCode = arr => {
+	let string = ''
+	for (let i = 0; i < arr.length; i += 8192)
+		string += String.fromCharCode.apply(null, Array.prototype.slice.call(arr, i, i + 8192))
+	return string
+}
 
 const utf8decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : undefined
 
@@ -13,6 +19,21 @@ export function uint8ArrayToUtf8String(uint8array) {
 		return Buffer.from(uint8array).toString('utf8')
 	else
 		return decodeURIComponent(escape(arrayToCharCode(uint8array)))
+}
+
+// Text without a known encoding: UTF-8 if it can be, otherwise Latin-1.
+// A string that has valid UTF-8 characters and also a broken one was only cut in the middle of a character.
+export function uint8ArrayToText(uint8array) {
+	let string
+	try {
+		string = uint8ArrayToUtf8String(uint8array)
+	} catch (err) {
+		// Browsers without TextDecoder throw an error if it is not UTF-8.
+		return arrayToCharCode(uint8array)
+	}
+	if (string.includes('\uFFFD') && !/[^\x00-\x7f\uFFFD]/.test(string))
+		return arrayToCharCode(uint8array)
+	return string
 }
 
 // NOTE: EXIF strings are ASCII encoded, but since ASCII is subset of UTF-8
@@ -113,6 +134,10 @@ export class BufferView {
 	getString(offset = 0, length = this.byteLength) {
 		let arr = this.getUint8Array(offset, length)
 		return uint8ArrayToUtf8String(arr)
+	}
+
+	getText(offset = 0, length = this.byteLength) {
+		return uint8ArrayToText(this.getUint8Array(offset, length))
 	}
 
 	getLatin1String(offset = 0, length = this.byteLength) {

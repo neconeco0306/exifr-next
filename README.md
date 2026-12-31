@@ -1,12 +1,48 @@
-<img src="https://raw.githubusercontent.com/MikeKovarik/exifr/master/logo/blue-small.png" width="160" alt="exifr">
+# exifr-next
 
-[![Build Status](https://travis-ci.org/MikeKovarik/exifr.svg?branch=master)](https://travis-ci.org/MikeKovarik/exifr)
-[![Coverage Status](https://coveralls.io/repos/github/MikeKovarik/exifr/badge.svg)](https://coveralls.io/github/MikeKovarik/exifr)
-[![gzip size](http://img.badgesize.io/https://cdn.jsdelivr.net/npm/exifr/dist/mini.umd.js?compression=gzip)](https://www.jsdelivr.com/package/npm/exifr?path=dist)
-[![Dependency Status](https://david-dm.org/MikeKovarik/exifr.svg)](https://david-dm.org/MikeKovarik/exifr)
-[![jsDelivr downloads](https://data.jsdelivr.com/v1/package/npm/exifr/badge?style=rounded)](https://www.jsdelivr.com/package/npm/exifr?path=dist)
-[![npm downloads size](https://img.shields.io/npm/dm/exifr)](https://npmjs.org/package/exifr)
-[![NPM Version](https://img.shields.io/npm/v/exifr.svg?style=flat)](https://npmjs.org/package/exifr)
+A maintained fork of [exifr](https://github.com/MikeKovarik/exifr) by Mike Kovařík. The last version of exifr is from August 2021. The functions and options are the same. Some results are different, see below.
+
+This is not an official version, and the author of exifr is not involved.
+
+## Change to it
+
+This installs exifr-next under the name `exifr`, so your imports stay the same. It needs npm 7 or later:
+
+```
+npm install exifr@https://github.com/neconeco0306/exifr-next/releases/download/v7.2.0/exifr-next-7.2.0.tgz
+```
+
+## What is different
+
+| | exifr 7.1.3 | exifr-next |
+|-|-|-|
+| HEIC photos of iOS 18 | `Unknown file format` | works |
+| XMP that wants to change `Object` | changes it, for your whole program | ignored |
+| A JPEG segment at the end of a chunk | all metadata can be lost | works |
+| One damaged tag | hides the rest | the rest is read |
+| WebP (only in the `full` bundle) | `Unknown file format` | EXIF, XMP, ICC |
+| XMP in HEIC and AVIF | not read | works |
+| PNG metadata after the image | not read | works, but not for URLs |
+| `XPTitle` of Windows in Japanese | unreadable | works |
+
+The [changelog](CHANGELOG.md) has the full list.
+
+**Check these if your code depends on them:**
+
+- `output.errors` can now have errors of single damaged tags.
+- An unknown date such as `0000:00:00 00:00:00` is a string. It was a `Date` in 1899.
+- `gps()` gives `undefined` for a photo with an empty position. It was `NaN`.
+- IPTC text is read as UTF-8 if it is UTF-8. Code that repairs it with `decodeURIComponent(escape(text))` has to go.
+
+**Tested with:** the 783 tests of exifr, new tests with files made for each problem, and 387 photos that were read with both versions. Each photo was read with two sets of options. The result was the same 727 times and different 47 times. The differences are metadata that was missing before, corrected text and positions, and other error messages. In two files, the EXIF that is now found takes the place of XMP values with the same name.
+
+**Not fixed:** compressed text and ICC of PNG in browsers, XMP that is made to be slow, the dynamic `import()` in webpack and Vite, Fuji RAF, BigTIFF, and writing metadata. Dates are still in the local time zone.
+
+The code was written with the help of AI (Claude) and checked with the tests above. If a photo is read worse than with exifr, please open an issue.
+
+The rest of this page is the README of exifr. Its demo page runs the original version.
+
+---
 
 [Usage](#usage)
 •
@@ -38,7 +74,7 @@ Works everywhere, parses anything you throw at it.
 
 * 🏎️ **Fastest EXIF lib**: +-1ms per file
 * 🗃️ **Any input**: buffers, url, &lt;img&gt; tag, and more
-* 📷 Files: **.jpg**, **.tif**, **.png**, **.heic**, .avif, .iiq
+* 📷 Files: **.jpg**, **.tif**, **.png**, **.heic**, .avif, .webp, .iiq
 * 🔎 Segments: **TIFF** (EXIF, GPS, etc...), **XMP**, **ICC**, **IPTC**, JFIF, IHDR
 * 📑 **Reads only first few bytes**
 * 🔬 **Skips parsing tags you don't need**
@@ -73,15 +109,15 @@ You don't need to read the whole file to tell if there's EXIF in it. And you don
 
 Exifr does what no other JS lib does. It's **efficient** and **blazing fast**!
 
-| Segments | JPEG | TIFF / IIQ | HEIF (HEIC, AVIF) | PNG  |
-|-|-|-|-|-|
-| EXIF/TIFF, GPS | ✔ | ✔ | ✔ | ✔ |
-| XMP | ✔ | ✔ | ❌ | ✔ |
-| IPTC | ✔ | ✔ | ❌ | 🟡 *(If it's a part of IHDR)* |
-| ICC | ✔ | ✔ | ✔ | ✔ *(Node.js only, requires zlib)* |
-| Thumbnail | ✔ | ❌ | ❌ | ❌ |
-| JFIF *(JPEG header)* | ✔ | ⚫ | ⚫ | ⚫ |
-| IHDR *(PNG header)* | ⚫ | ⚫ | ⚫ | ✔ |
+| Segments | JPEG | TIFF / IIQ | HEIF (HEIC, AVIF) | PNG  | WebP |
+|-|-|-|-|-|-|
+| EXIF/TIFF, GPS | ✔ | ✔ | ✔ | ✔ | ✔ |
+| XMP | ✔ | ✔ | ✔ | ✔ | ✔ |
+| IPTC | ✔ | ✔ | ❌ | 🟡 *(If it's a part of IHDR)* | ❌ |
+| ICC | ✔ | ✔ | ✔ | ✔ *(Node.js only, requires zlib)* | ✔ |
+| Thumbnail | ✔ | ✔ | ❌ | ❌ | ❌ |
+| JFIF *(JPEG header)* | ✔ | ⚫ | ⚫ | ⚫ | ⚫ |
+| IHDR *(PNG header)* | ⚫ | ⚫ | ⚫ | ✔ | ⚫ |
 
 
 ## Usage
@@ -105,9 +141,7 @@ Exifr does what no other JS lib does. It's **efficient** and **blazing fast**!
 
 ## Installation
 
-```
-npm install exifr
-```
+See [Change to it](#change-to-it) at the top.
 
 Exifr comes in three prebuilt bundles. It's a good idea to start development with `full` and then scale down to `lite`, `mini`, or better yet, [build your own](#advanced-apis) around modular core.
 
@@ -124,9 +158,9 @@ var exifr = require('exifr') // => exifr/dist/full.umd.cjs
 <!-- ES Module in modern browsers -->
 <script type="module">import exifr from 'node_modules/exifr/dist/lite.esm.js';</script>
 <!-- classic UMD script -->
-<script src="https://cdn.jsdelivr.net/npm/exifr/dist/lite.umd.js"></script>
+<script src="node_modules/exifr/dist/lite.umd.js"></script>
 <!-- IE10 & old browsers. You also need Promise polyfill -->
-<script src="https://cdn.jsdelivr.net/npm/exifr/dist/lite.legacy.umd.js"></script>
+<script src="node_modules/exifr/dist/lite.legacy.umd.js"></script>
 ```
 
 **Browsers**: `lite` and `mini` are recommended because of balance between features and file size. UMD format attaches the library to global `window.exifr` object.
@@ -154,7 +188,7 @@ Of course, you can use the `full` version in browser, or use any other build in 
 |                 | full | lite | mini | core |
 |-----------------|------|------|------|------|
 | chunked<br>file readers | BlobReader<br>UrlFetcher (*+ Node.js*)<br>FsReader<br>Base64Reader | BlobReader<br>UrlFetcher (*Browser only*) | BlobReader | none |
-| file parsers    | `*.jpg`<br>`*.heic`<br>`*.tif`/`*.iiq`<br>`*.png` | `*.jpg`<br>`*.heic` | `*.jpg` | none |
+| file parsers    | `*.jpg`<br>`*.heic`<br>`*.tif`/`*.iiq`<br>`*.png`<br>`*.webp` | `*.jpg`<br>`*.heic` | `*.jpg` | none |
 | segment<br>parsers | TIFF (EXIF)<br>IPTC<br>XMP<br>ICC<br>JFIF<br>IHDR | TIFF (EXIF)<br>XMP | TIFF (EXIF) | none |
 | dictionaries    | TIFF (+ less frequent tags)<br>IPTC<br>ICC<br>JFIF<br>IHDR | only TIFF keys<br>(IFD0, EXIF, GPS) | none | none |
 | size +-         | 73 Kb | 45 Kb | 29 Kb | 15 Kb |
@@ -360,14 +394,14 @@ Aforementioned functions are wrappers that internally:
 2) call `.read(file)` to load the file
 3) call `.parse()` or `.extractThumbnail()` to get an output
 
-You can instantiate `Exif` yourself to parse metadata and extract thumbnail efficiently at the same time. In Node.js it's also necessary to close the file with `.file.close()` if it's read in the chunked mode.
+You can instantiate `Exif` yourself to parse metadata and extract thumbnail efficiently at the same time. In Node.js the file has to be closed with `.close()` when you are done.
 
 ```js
 let exr = new Exifr(options)
 await exr.read(file)
 let output = await exr.parse()
 let buffer = await exr.extractThumbnail()
-await exr.file?.close?.()
+await exr.close()
 ```
 
 ### `file` argument
@@ -1054,4 +1088,4 @@ PRs are gladly accepted. Please run tests before you create one:
 
 ## License
 
-MIT, Mike Kovařík, Mutiny.cz
+MIT, Mike Kovařík, Mutiny.cz. The changes of exifr-next are MIT too.

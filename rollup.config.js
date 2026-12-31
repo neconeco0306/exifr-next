@@ -164,8 +164,9 @@ const babelLegacy = {
 var external = [...builtinModules, ...Object.keys(pkg.dependencies || {})]
 var globals = objectFromArray(external)
 
-var name = pkg.name
-var amd = {id: pkg.name}
+// Not the name of the package. Pages that use window.exifr have to work without changes.
+var name = 'exifr'
+var amd = {id: 'exifr'}
 
 function createLegacyBundle(inputPath, outputPath) {
 	return {

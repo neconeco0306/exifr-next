@@ -14,6 +14,6 @@ export async function gps(input) {
 	let output = await exr.parse()
 	if (output && output.gps) {
 		let {latitude, longitude} = output.gps
-		return {latitude, longitude}
+		if (latitude !== undefined) return {latitude, longitude}
 	}
 }

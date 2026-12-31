@@ -1,8 +1,11 @@
 {
-  "name": "exifr",
-  "version": "7.1.3",
-  "description": "📷 The fastest and most versatile JavaScript EXIF reading library.",
-  "author": "Mike Kovarik",
+  "name": "exifr-next",
+  "version": "7.2.0",
+  "description": "A maintained fork of exifr. Reads EXIF, GPS, XMP, ICC and IPTC from JPEG, HEIC, AVIF, PNG, WebP and TIFF.",
+  "author": "neconeco0306",
+  "contributors": [
+    "Mike Kovarik (author of exifr)"
+  ],
   "license": "MIT",
   "keywords": [
     "exif",
@@ -12,6 +15,7 @@
     "heif",
     "heic",
     "avif",
+    "webp",
     "tiff",
     "xmp",
     "gps",
@@ -22,11 +26,11 @@
     "orientation",
     "makernote"
   ],
-  "homepage": "https://mutiny.cz/exifr/",
-  "bugs": "https://github.com/MikeKovarik/exifr/issues",
+  "homepage": "https://github.com/neconeco0306/exifr-next#readme",
+  "bugs": "https://github.com/neconeco0306/exifr-next/issues",
   "repository": {
     "type": "git",
-    "url": "https://github.com/MikeKovarik/exifr.git"
+    "url": "git+https://github.com/neconeco0306/exifr-next.git"
   },
   "main": "./dist/full.umd.js",
   "module": "./dist/full.esm.mjs",

@@ -1,6 +1,6 @@
 import {AppSegmentParserBase} from '../parser.mjs'
 import {segmentParsers} from '../plugins.mjs'
-import {undefinedIfEmpty} from '../util/helpers.mjs'
+import {undefinedIfEmpty, hasOwn} from '../util/helpers.mjs'
 import {BufferView} from '../util/BufferView.mjs'
 
 
@@ -44,6 +44,8 @@ export default class Xmp extends AppSegmentParserBase {
 			// first and second chunk both have 0 as the chunk number.
 			// the true first chunk (the one with <x:xmpme) has zeroes in the last two bytes of the chunk header.
 			if (chunk.getUint8(offset + 77) !== 0) seg.chunkNumber++
+			// Offset of this part in the whole extended XMP. The main XMP has to stay before the first part.
+			seg.position = chunk.getUint32(offset + 75) + 1
 		} else {
 			// The main XMP segment is not numbered and we can't determine if there's any XMP Extended chunks without
 			// parsing and looking for 'HasExtendedXMP'. We don't want to read in this simple due to 1) side effects
@@ -55,7 +57,16 @@ export default class Xmp extends AppSegmentParserBase {
 	}
 
 	static handleMultiSegments(allSegments) {
-		return allSegments.map(seg => seg.chunk.getString()).join('')
+		// Joined as bytes and not as strings, because a part can end in the middle of a character.
+		let length = 0
+		for (let seg of allSegments) length += seg.chunk.byteLength
+		let joined = new Uint8Array(length)
+		let offset = 0
+		for (let seg of allSegments) {
+			joined.set(seg.chunk.toUint8(), offset)
+			offset += seg.chunk.byteLength
+		}
+		return new BufferView(joined).getString()
 	}
 
 	// WARNING: XMP as IFD0 tag in TIFF can be either Uint8Array or string.
@@ -83,6 +94,7 @@ export default class Xmp extends AppSegmentParserBase {
 		let namespace
 		for (let tag of tags) {
 			for (let prop of tag.properties) {
+				if (!isSafeKey(prop.ns)) continue
 				namespace = getNamespace(prop.ns, xmp)
 				assignToObject(prop, namespace)
 			}
@@ -151,7 +163,7 @@ export class XmlAttr {
 		let ns = match[1]
 		let name = match[2]
 		let value = match[3].slice(1, -1)
-		value = normalizeValue(value)
+		value = normalizeValue(decodeEntities(value))
 		return new XmlAttr(ns, name, value)
 	}
 
@@ -204,7 +216,7 @@ export class XmlTag {
 		this.innerXml = innerXml
 		this.attrs = XmlAttr.findAll(attrString)
 		this.children = XmlTag.findAll(innerXml)
-		this.value = this.children.length === 0 ? normalizeValue(innerXml) : undefined
+		this.value = this.children.length === 0 ? normalizeValue(decodeEntities(innerXml)) : undefined
 		this.properties = [...this.attrs, ...this.children]
 	}
 
@@ -262,7 +274,7 @@ export class XmlTag {
 
 function assignToObject(prop, target) {
 	let serialized = prop.serialize()
-	if (serialized !== undefined)
+	if (serialized !== undefined && isSafeKey(prop.name))
 		target[prop.name] = serialized
 }
 
@@ -270,7 +282,24 @@ var serialize = prop => prop.serialize()
 
 var unwrapArray = array => array.length === 1 ? array[0] : array
 
-var getNamespace = (ns, root) => root[ns] ? root[ns] : root[ns] = {}
+// Names come from the file. Without the check for own properties, a namespace that is called 'constructor'
+// would write into Object itself.
+var getNamespace = (ns, root) => hasOwn(root, ns) ? root[ns] : root[ns] = {}
+var isSafeKey = key => key !== '__proto__'
+
+const entities = {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'"}
+function decodeEntities(string) {
+	if (typeof string !== 'string' || !(string.includes('&') || string.includes('<![CDATA['))) return string
+	return string.replace(/<!\[CDATA\[([\s\S]*?)\]\]>|&(?:#(\d{1,7})|#[xX]([\da-fA-F]{1,6})|(amp|lt|gt|quot|apos));/g, (match, cdata, decimal, hex, name) => {
+		if (cdata !== undefined) return cdata
+		if (name) return entities[name]
+		let code = decimal ? parseInt(decimal, 10) : parseInt(hex, 16)
+		if (code === 0 || code > 0x10FFFF) return match
+		if (code < 0x10000) return String.fromCharCode(code)
+		code -= 0x10000
+		return String.fromCharCode(0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF))
+	})
+}
 
 function matchAll(string, regex) {
 	let matches = []
@@ -281,10 +310,13 @@ function matchAll(string, regex) {
 	return matches
 }
 
+const MAX_SAFE_INTEGER = 9007199254740991
+
 export function normalizeValue(value) {
 	if (isUndefinable(value)) return undefined
 	let num = Number(value)
-	if (!Number.isNaN(num)) return num
+	// Long IDs would lose their last digits as a number.
+	if (!Number.isNaN(num)) return /^\s*[+-]?\d+\s*$/.test(value) && Math.abs(num) > MAX_SAFE_INTEGER ? value.trim() : num
 	let lowercase = value.toLowerCase()
 	if (lowercase === 'true') return true
 	if (lowercase === 'false') return false

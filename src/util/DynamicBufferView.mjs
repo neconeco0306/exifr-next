@@ -31,7 +31,7 @@ export class DynamicBufferView extends BufferView {
 	_extend(newLength) {
 		let uintView
 		if (platform.hasBuffer)
-			uintView = Buffer.allocUnsafe(newLength)
+			uintView = Buffer.alloc(newLength) // not allocUnsafe: parts that are never read would show old memory
 		else
 			uintView = new Uint8Array(newLength)
 		let dataView = new DataView(uintView.buffer, uintView.byteOffset, uintView.byteLength)
@@ -79,6 +79,7 @@ export class Ranges {
 	// TODO: add padding - because it's better to do just one disk read instead of two
 	//       even though there are a few unused bytes between the two needed ranges
 	add(offset, length, padding = 0) {
+		if (this.available(offset, length)) return
 		let end = offset + length
 		let within = this.list.filter(range => isBetween(offset, range.offset, end) || isBetween(offset, range.end, end))
 		if (within.length > 0) {
