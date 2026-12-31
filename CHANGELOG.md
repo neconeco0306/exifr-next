@@ -7,7 +7,7 @@
 
 ### Fixed
 - Next.js with Turbopack: `Couldn't load fs` and `Couldn't load zlib` on the server, and reading a file from a path failed (#107).
-- The code for bundlers has no `require()` with a variable any more (#86), and it has the comment for Vite (#92).
+- Bundlers no longer see a `require()` with a variable, which some of them warned about (#86), and the dynamic `import()` has the comment for Vite (#92).
 
 ## [7.2.0]
 
