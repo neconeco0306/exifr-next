@@ -6,10 +6,10 @@ This is not an official version, and the author of exifr is not involved.
 
 ## Change to it
 
-This installs exifr-next under the name `exifr`, so your imports stay the same. It needs npm 7 or later:
+This installs exifr-next under the name `exifr`, so your imports stay the same. It needs npm 6.9 or later:
 
 ```
-npm install exifr@https://github.com/neconeco0306/exifr-next/releases/download/v7.2.0/exifr-next-7.2.0.tgz
+npm install exifr@npm:exifr-next
 ```
 
 ## What is different
